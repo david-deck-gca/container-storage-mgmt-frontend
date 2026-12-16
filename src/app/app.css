@@ -150,10 +150,10 @@ main {
   line-height: 1.5;
 }
 .camera-actions,
-.photo-actions {
+.photo-actions,
+.sign-actions {
   display: flex;
   flex-wrap: wrap;
-  gap: 10px;
   justify-content: center;
 }
 button {
@@ -185,7 +185,8 @@ video {
   gap: 8px;
   margin: 0 0 13px;
 }
-.photo-actions {
+.photo-actions,
+.sign-actions {
   align-items: center;
   background: #0e1811;
   border: 1px solid #506754;
@@ -195,9 +196,7 @@ video {
 }
 .photo-actions > span {
   color: #eaf0eb;
-  font:
-    700 0.78rem/1 Arial,
-    sans-serif;
+  font: 700 0.78rem/1 Arial, sans-serif;
   margin: 0 3px 0 2px;
 }
 .select-control {

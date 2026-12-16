@@ -934,6 +934,41 @@ describe('App', () => {
     expect(savedResults.querySelector<HTMLButtonElement>('.saved-record-list button')?.disabled).toBe(false);
   });
 
+  it('opens the signature panel from the Sign button and closes it on cancel', () => {
+    const fixture = TestBed.createComponent(App);
+    fixture.detectChanges();
+    const root = fixture.nativeElement as HTMLElement;
+    const sign = root.querySelector<HTMLButtonElement>('[aria-label="Signature"] button')!;
+
+    expect(sign.textContent?.trim()).toBe('Sign');
+    expect(sign.getAttribute('aria-expanded')).toBe('false');
+    expect(root.querySelector('app-signature-pad')).toBeNull();
+
+    sign.click();
+    fixture.detectChanges();
+    expect(sign.getAttribute('aria-expanded')).toBe('true');
+    expect(root.querySelector('app-signature-pad canvas')).not.toBeNull();
+
+    root.querySelectorAll<HTMLButtonElement>('app-signature-pad .pad-actions button')[1].click();
+    fixture.detectChanges();
+    expect(root.querySelector('app-signature-pad')).toBeNull();
+  });
+
+  it('should list a saved signature with a PDF viewer instead of a photo viewer', () => {
+    const fixture = TestBed.createComponent(App);
+    const app = fixture.componentInstance as unknown as { savedRecords: { set(records: unknown[]): void } };
+    app.savedRecords.set([{ id: 's1', savedAt: '2026-12-16T10:00:00.000Z', kind: 'signature', payload: { source: { fileName: 'signature-1.pdf' } }, thumbnailUrl: 'blob:sig', hasImage: false, hasDocument: true, imageInfo: { width: 0, height: 0, sizeBytes: 20480 }, remoteStatus: 'not-saved-remotely' }]);
+    fixture.detectChanges();
+
+    const text = (fixture.nativeElement as HTMLElement).querySelector('.saved-results')!.textContent!;
+    expect(text).toContain('signature-1.pdf');
+    expect(text).toContain('20 KB');
+    expect(text).toContain('Local only');
+    expect(text).toContain('View PDF');
+    expect(text).not.toContain('View photo');
+    expect(text).not.toContain('Not saved remotely');
+  });
+
   it('should show the remote synchronization status for saved records', () => {
     const fixture = TestBed.createComponent(App);
     const app = fixture.componentInstance as unknown as {
