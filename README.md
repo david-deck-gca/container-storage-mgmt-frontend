@@ -45,7 +45,7 @@ The user can provide an image in two ways:
 
 ### Maximum camera resolution detection
 
-The maximum resolution is stored in the IndexedDB `container-mark-reader` database (version 3, `settings` store, key `cameraMaxResolution`: `width`, `height`, `method`, `deviceId`, `measuredAt`). When it is missing, the app measures it at startup: it asks the camera for its announced maximum, takes temporary photos (tried from the largest size down) and stores the size actually produced. Temporary photos are discarded and never saved or sent. **New (small)** and **New (max)** stay disabled while the test runs (camera permission is requested on first launch); **New (max)** stays disabled if the test fails, and the test is repeated at the next start. If a maximum-size photo later fails, the stored value is cleared and measured again at the next start.
+The maximum resolution is stored in the IndexedDB `container-mark-reader` database (version 4, `settings` store, key `cameraMaxResolution`: `width`, `height`, `method`, `deviceId`, `measuredAt`). When it is missing, the app measures it at startup: it asks the camera for its announced maximum, takes temporary photos (tried from the largest size down) and stores the size actually produced. Temporary photos are discarded and never saved or sent. **New (small)** and **New (max)** stay disabled while the test runs (camera permission is requested on first launch); **New (max)** stays disabled if the test fails, and the test is repeated at the next start. If a maximum-size photo later fails, the stored value is cleared and measured again at the next start.
 
 For an existing image, the application:
 
@@ -57,6 +57,14 @@ For an existing image, the application:
 6. Displays the image in the crop editor.
 
 The original file is not replaced by a resized OCR image.
+
+## Signature
+
+The **Sign** button shows a drawing panel under the capture controls. The user signs with a finger, a stylus or a mouse (Pointer Events, so tablets work; the page does not scroll while drawing). The strokes are kept as vector points, so rotating the tablet does not lose the signature. **Clear** erases it, **Cancel** closes the panel, **Save signature** (enabled once something is drawn; optional signer name) builds a one-page landscape A4 PDF (only the signature image, as large as the page allows, plus the signer name if given) with no external library (`src/app/signature-pdf.ts`).
+
+The PDF is stored in the IndexedDB `documents` store (database version 4) and the record appears in **Saved results** with a signature preview, the PDF file size and the label "Local only". **View PDF** shows **Open** and **Download** links. Signatures are not uploaded: the remote synchronization only handles records that hold a photo.
+
+Limits: this is a simple electronic signature (image of the stroke plus the device clock), not an advanced or qualified one under eIDAS; it is stored unencrypted on the device and is personal data; text in the PDF is limited to Latin-1 characters; there is no keyboard alternative to the handwritten gesture.
 
 ## Crop Modes
 

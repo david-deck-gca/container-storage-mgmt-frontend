@@ -4,6 +4,8 @@ import {
   createImageCapture, fitWithin, measureImage, probeCameraMaxResolution,
 } from './camera-resolution';
 import { OcrMode, OcrService } from './ocr.service';
+import { SignaturePad, SignatureResult } from './signature-pad';
+import { buildSignaturePdf } from './signature-pdf';
 
 type CaptureMode = 'auto-crop' | 'manual-crop';
 type FieldKey = 'maxWorkingPressureBar' | 'maxWorkingPressurePsi' | 'containerId' | 'isoCode' | 'approvalCode' | 'applicableRegulations' | 'tankCode' | 'kemlerCode' | 'unNumber' | 'mpgmKg' | 'mpgmLb' | 'tareKg' | 'tareLb' | 'payloadKg' | 'payloadLb' | 'capacityLiters' | 'capacityUsGallons' | 'capacityCubicMeters' | 'capacityCubicFeet';
@@ -17,8 +19,10 @@ type RemoteStatus = 'not-saved-remotely' | 'saved-remotely';
 type SyncWarning = 'offline' | 'remote-unavailable' | null;
 type CameraProbeState = 'checking' | 'probing' | 'ready' | 'unavailable';
 type ImageInfo = { width: number; height: number; sizeBytes: number };
-type StoredRecord = { id: string; savedAt: string; payload: unknown; imageInfo?: ImageInfo; thumbnail?: Blob; hasImage?: boolean; remoteStatus?: RemoteStatus; image?: Blob };
+type RecordKind = 'photo' | 'signature';
+type StoredRecord = { id: string; savedAt: string; kind?: RecordKind; payload: unknown; imageInfo?: ImageInfo; thumbnail?: Blob; hasImage?: boolean; hasDocument?: boolean; remoteStatus?: RemoteStatus; image?: Blob };
 type StoredImage = { id: string; image: Blob };
+type StoredDocument = { id: string; pdf: Blob };
 type SavedRecord = StoredRecord & { thumbnailUrl: string | null };
 const DEFAULT_CROP: CropRect = { x: 0, y: 0, width: 1, height: 1 };
 const MAX_FULL_PHOTO_PIXELS = 4_000_000;
@@ -75,6 +79,7 @@ type DiagnosticContext = {
 
 @Component({
   selector: 'app-root',
+  imports: [SignaturePad],
   templateUrl: './app.html',
   styleUrl: './app.css',
 })
@@ -120,6 +125,9 @@ export class App {
   protected readonly savedRecords = signal<SavedRecord[]>([]);
   protected readonly savedJson = signal<string | null>(null);
   protected readonly savedPhoto = signal<{ id: string; name: string; url: string } | null>(null);
+  protected readonly savedDocument = signal<{ id: string; name: string; url: string } | null>(null);
+  /** The signature drawing panel is shown. */
+  protected readonly signing = signal(false);
   protected readonly syncWarning = signal<SyncWarning>(null);
   protected readonly savedResultsWarning = computed(() => this.hasPendingRemoteSync() ? this.syncWarning() : null);
   protected readonly fields = signal<Record<FieldKey, ContainerField>>({
@@ -695,6 +703,98 @@ export class App {
     }
   }
 
+  protected toggleSignaturePad(): void {
+    this.signing.update((open) => !open);
+  }
+
+  /** Builds the PDF from the drawn signature and stores it locally (never uploaded: no `hasImage`). */
+  protected async saveSignature(result: SignatureResult): Promise<void> {
+    try {
+      const signedAt = new Date();
+      const fileName = `signature-${signedAt.toISOString().replace(/[:.]/g, '-')}.pdf`;
+      const pdf = buildSignaturePdf({
+        jpeg: new Uint8Array(await result.jpeg.arrayBuffer()),
+        width: result.width,
+        height: result.height,
+        signedAt,
+        signerName: result.signerName,
+      });
+      const id = crypto.randomUUID();
+      const payload = {
+        type: 'signature',
+        signedAt: signedAt.toISOString(),
+        signerName: result.signerName,
+        source: { fileName },
+        signature: { strokes: result.strokeCount, width: result.width, height: result.height },
+        pdf: { sizeBytes: pdf.size },
+      };
+      const record: StoredRecord = {
+        id,
+        savedAt: signedAt.toISOString(),
+        kind: 'signature',
+        payload,
+        thumbnail: result.thumbnail,
+        imageInfo: { width: 0, height: 0, sizeBytes: pdf.size },
+        hasImage: false,
+        hasDocument: true,
+        remoteStatus: 'not-saved-remotely',
+      };
+      const database = await this.openSavedRecordsDatabase();
+      try {
+        await new Promise<void>((resolve, reject) => {
+          const transaction = database.transaction(['records', 'documents'], 'readwrite');
+          transaction.objectStore('records').add(record);
+          transaction.objectStore('documents').add({ id, pdf } satisfies StoredDocument);
+          transaction.oncomplete = () => resolve();
+          transaction.onerror = () => reject(transaction.error);
+          transaction.onabort = () => reject(transaction.error);
+        });
+      } finally {
+        database.close();
+      }
+      this.signing.set(false);
+      await this.loadSavedRecords();
+      this.status.set('Signature saved as a PDF on this device.');
+    } catch (error: unknown) {
+      this.addDiagnostic('IndexedDB', 'The signature could not be saved locally.', this.errorMessage(error));
+    }
+  }
+
+  protected isSignature(record: SavedRecord): boolean {
+    return record.kind === 'signature';
+  }
+
+  protected async viewSavedDocument(record: SavedRecord): Promise<void> {
+    if (!record.hasDocument) return;
+    try {
+      const database = await this.openSavedRecordsDatabase();
+      let stored: StoredDocument | undefined;
+      try {
+        stored = await new Promise<StoredDocument | undefined>((resolve, reject) => {
+          const request = database.transaction('documents', 'readonly').objectStore('documents').get(record.id);
+          request.onsuccess = () => resolve(request.result as StoredDocument | undefined);
+          request.onerror = () => reject(request.error);
+        });
+      } finally {
+        database.close();
+      }
+      if (!stored?.pdf) {
+        this.addDiagnostic('IndexedDB', 'The saved PDF is no longer available.');
+        return;
+      }
+      this.closeSavedDocument();
+      this.savedDocument.set({ id: record.id, name: this.savedRecordName(record), url: URL.createObjectURL(stored.pdf) });
+    } catch (error: unknown) {
+      this.addDiagnostic('IndexedDB', 'The saved PDF could not be loaded.', this.errorMessage(error));
+    }
+  }
+
+  protected closeSavedDocument(): void {
+    const current = this.savedDocument();
+    if (current) URL.revokeObjectURL(current.url);
+    this.savedDocument.set(null);
+  }
+
   protected showSavedJson(record: SavedRecord): void {
     this.savedJson.set(JSON.stringify(record.payload, null, 2));
   }
@@ -735,9 +835,10 @@ export class App {
     try {
       const database = await this.openSavedRecordsDatabase();
       await new Promise<void>((resolve, reject) => {
-        const transaction = database.transaction(['records', 'images'], 'readwrite');
+        const transaction = database.transaction(['records', 'images', 'documents'], 'readwrite');
         transaction.objectStore('records').delete(id);
         transaction.objectStore('images').delete(id);
+        transaction.objectStore('documents').delete(id);
         transaction.oncomplete = () => resolve();
         transaction.onerror = () => reject(transaction.error);
         transaction.onabort = () => reject(transaction.error);
@@ -749,6 +850,7 @@ export class App {
         return records.filter((record) => record.id !== id);
       });
       if (this.savedPhoto()?.id === id) this.closeSavedPhoto();
+      if (this.savedDocument()?.id === id) this.closeSavedDocument();
       this.status.set('Saved record deleted.');
     } catch (error: unknown) {
       this.addDiagnostic('IndexedDB', 'The saved record could not be deleted.', this.errorMessage(error));
@@ -762,9 +864,10 @@ export class App {
     try {
       const database = await this.openSavedRecordsDatabase();
       await new Promise<void>((resolve, reject) => {
-        const transaction = database.transaction(['records', 'images'], 'readwrite');
+        const transaction = database.transaction(['records', 'images', 'documents'], 'readwrite');
         transaction.objectStore('records').clear();
         transaction.objectStore('images').clear();
+        transaction.objectStore('documents').clear();
         transaction.oncomplete = () => resolve();
         transaction.onerror = () => reject(transaction.error);
         transaction.onabort = () => reject(transaction.error);
@@ -776,6 +879,7 @@ export class App {
       this.savedRecords.set([]);
       this.savedJson.set(null);
       this.closeSavedPhoto();
+      this.closeSavedDocument();
       this.status.set('All saved results deleted.');
     } catch (error: unknown) {
       this.addDiagnostic('IndexedDB', 'Saved results could not be deleted.', this.errorMessage(error));
@@ -800,6 +904,7 @@ export class App {
       if (record.thumbnailUrl) URL.revokeObjectURL(record.thumbnailUrl);
     }
     this.closeSavedPhoto();
+    this.closeSavedDocument();
   }
 
   protected ngOnInit(): void {
@@ -1036,6 +1141,7 @@ export class App {
   }
 
   protected remoteStatusLabel(record: SavedRecord): string {
+    if (record.kind === 'signature') return 'Local only';
     return record.remoteStatus === 'saved-remotely' ? 'Saved remotely' : 'Not saved remotely';
   }
 
@@ -2220,10 +2326,13 @@ export class App {
 
   private openSavedRecordsDatabase(): Promise<IDBDatabase> {
     return new Promise((resolve, reject) => {
-      const request = indexedDB.open('container-mark-reader', 3);
+      const request = indexedDB.open('container-mark-reader', 4);
       request.onupgradeneeded = (event) => {
         const database = request.result;
         const transaction = request.transaction;
+        if (!database.objectStoreNames.contains('documents')) {
+          database.createObjectStore('documents', { keyPath: 'id' });
+        }
         if (!database.objectStoreNames.contains('settings')) {
           database.createObjectStore('settings', { keyPath: 'key' });
         }
