@@ -1,4 +1,8 @@
 import { Component, ElementRef, Injector, afterNextRender, computed, inject, signal, viewChild } from '@angular/core';
+import {
+  CAMERA_MAX_RESOLUTION_KEY, CameraMaxResolution, ImageCaptureLike, PREVIEW_VIDEO_CONSTRAINTS, PhotoSize, SMALL_PHOTO_MAX_SIDE,
+  createImageCapture, fitWithin, measureImage, probeCameraMaxResolution,
+} from './camera-resolution';
 import { OcrMode, OcrService } from './ocr.service';
 
 type CaptureMode = 'auto-crop' | 'manual-crop';
@@ -11,7 +15,9 @@ type DecodedImage = { source: CanvasImageSource; width: number; height: number; 
 type RawScan = { label: string; lines: Array<{ text: string; confidence: number }>; durationMs: number; pixelCount: number };
 type RemoteStatus = 'not-saved-remotely' | 'saved-remotely';
 type SyncWarning = 'offline' | 'remote-unavailable' | null;
-type StoredRecord = { id: string; savedAt: string; payload: unknown; thumbnail?: Blob; hasImage?: boolean; remoteStatus?: RemoteStatus; image?: Blob };
+type CameraProbeState = 'checking' | 'probing' | 'ready' | 'unavailable';
+type ImageInfo = { width: number; height: number; sizeBytes: number };
+type StoredRecord = { id: string; savedAt: string; payload: unknown; imageInfo?: ImageInfo; thumbnail?: Blob; hasImage?: boolean; remoteStatus?: RemoteStatus; image?: Blob };
 type StoredImage = { id: string; image: Blob };
 type SavedRecord = StoredRecord & { thumbnailUrl: string | null };
 const DEFAULT_CROP: CropRect = { x: 0, y: 0, width: 1, height: 1 };
@@ -74,6 +80,7 @@ type DiagnosticContext = {
 })
 export class App {
   protected readonly fileInput = viewChild<ElementRef<HTMLInputElement>>('fileInput');
+  protected readonly nativeCameraInput = viewChild<ElementRef<HTMLInputElement>>('nativeCameraInput');
   protected readonly previewImage = viewChild<ElementRef<HTMLImageElement>>('previewImage');
   protected readonly videoPreview = viewChild<ElementRef<HTMLVideoElement>>('videoPreview');
   protected readonly sourceName = signal('');
@@ -87,6 +94,15 @@ export class App {
   protected readonly cropResizeHandles: CropResizeHandle[] = ['top-left', 'top-right', 'bottom-left', 'bottom-right'];
   protected readonly captureMode = signal<CaptureMode>(defaultCaptureMode());
   protected readonly cameraOpen = signal(false);
+  protected readonly photoSize = signal<PhotoSize>('small');
+  protected readonly cameraProbe = signal<CameraProbeState>('checking');
+  /** OCR mode "None": photos are only captured and stored, with no OCR and no tilt guidance/correction. */
+  protected readonly ocrDisabled = computed(() => this.ocrService.disabled());
+  /** True once the current photo has been stored (automatically when OCR is off). */
+  protected readonly photoSaved = signal(false);
+  protected readonly cameraMaxResolution = signal<CameraMaxResolution | null>(null);
+  /** The device camera app (`<input capture>`) is offered on touch devices: native resolution and image processing. */
+  protected readonly showNativeCamera = typeof navigator !== 'undefined' && navigator.maxTouchPoints > 0;
   protected readonly cameraAlignmentAngle = signal<number | null>(null);
   protected readonly cameraAlignmentStatus = computed(() => {
     const angle = this.cameraAlignmentAngle();
@@ -154,6 +170,8 @@ export class App {
   });
 
   private stream: MediaStream | null = null;
+  private imageCapture: ImageCaptureLike | null = null;
+  private capturing = false;
   private cameraAlignmentTimer: ReturnType<typeof setInterval> | null = null;
   private cameraOrientationAngle: number | null = null;
   private readonly orientationHandler = (event: DeviceOrientationEvent) => {
@@ -188,6 +206,11 @@ export class App {
   protected openFilePicker(): void {
     this.clearFields();
     this.fileInput()?.nativeElement.click();
+  }
+
+  protected openNativeCamera(): void {
+    this.clearFields();
+    this.nativeCameraInput()?.nativeElement.click();
   }
 
   protected selectFile(event: Event): void {
@@ -270,8 +293,9 @@ export class App {
     }
   }
 
-  protected async openCamera(): Promise<void> {
+  protected async openCamera(size: PhotoSize = 'small'): Promise<void> {
     this.clearFields();
+    this.photoSize.set(size);
     this.cameraAlignmentAngle.set(null);
     this.cameraOrientationAngle = null;
     if (!navigator.mediaDevices?.getUserMedia) {
@@ -279,19 +303,24 @@ export class App {
       return;
     }
     try {
-      await this.requestCameraOrientationPermission();
+      if (!this.ocrDisabled()) await this.requestCameraOrientationPermission();
+      const stored = this.cameraMaxResolution();
+      // With still capture the stream is only a preview; without it the stream itself must reach the stored size.
+      const videoSize = size === 'max' && stored?.method === 'stream' ? { width: { ideal: stored.width }, height: { ideal: stored.height } } : PREVIEW_VIDEO_CONSTRAINTS;
       const stream = await navigator.mediaDevices.getUserMedia({
-        video: { facingMode: { ideal: 'environment' }, width: { ideal: 1920 }, height: { ideal: 1080 } },
+        video: { facingMode: { ideal: 'environment' }, ...videoSize },
         audio: false,
       });
       this.stream = stream;
+      const track = stream.getVideoTracks?.()[0];
+      this.imageCapture = size === 'max' && stored?.method === 'takePhoto' && track ? createImageCapture(track) : null;
       this.cameraOpen.set(true);
       afterNextRender(() => {
         const video = this.videoPreview()?.nativeElement;
         if (video && this.stream === stream) {
           video.srcObject = stream;
           void video.play();
-          this.startCameraAlignmentMonitoring();
+          if (!this.ocrDisabled()) this.startCameraAlignmentMonitoring();
         }
       }, { injector: this.injector });
     } catch (error: unknown) {
@@ -299,39 +328,79 @@ export class App {
     }
   }
 
-  protected capturePhoto(): void {
+  protected async capturePhoto(): Promise<void> {
     const video = this.videoPreview()?.nativeElement;
     if (!video || video.videoWidth === 0 || video.videoHeight === 0) {
       this.addDiagnostic('Camera', 'The camera is not ready yet. Wait for the preview, then capture again.');
       return;
     }
-    if (this.cameraAlignmentStatus() === 'tilted') {
+    // The tilt guidance and correction only help OCR: they are skipped when OCR is off.
+    const tiltCorrection = !this.ocrDisabled();
+    if (tiltCorrection && this.cameraAlignmentStatus() === 'tilted') {
       this.addDiagnostic('Camera alignment', `The camera appears tilted by about ${Math.abs(this.cameraAlignmentAngle() ?? 0)}°. You can capture anyway, but horizontal lines may be split by OCR.`);
     }
+    if (this.capturing) return;
+    this.capturing = true;
+    const suffix = this.photoSize();
+    const stillPhoto = suffix === 'max' ? await this.takeMaxStillPhoto() : null;
+    if (stillPhoto) {
+      // Used as-is: redrawing a full-resolution photo on a canvas needs hundreds of MB and would re-encode it.
+      const angle = tiltCorrection ? this.cameraAlignmentAngle() : null;
+      if (angle !== null && Math.abs(angle) >= CAMERA_ROTATION_MIN_DEGREES) {
+        this.addDiagnostic('Camera alignment', `Maximum-resolution photos are not rotation-corrected (tilt about ${Math.abs(angle)}°). Review the crop before scanning.`);
+      }
+      this.useImage(stillPhoto, this.capturedPhotoName(suffix), stillPhoto);
+      this.closeCamera();
+      return;
+    }
+    const target = suffix === 'small'
+      ? fitWithin(video.videoWidth, video.videoHeight, SMALL_PHOTO_MAX_SIDE)
+      : { width: video.videoWidth, height: video.videoHeight };
     const canvas = document.createElement('canvas');
-    canvas.width = video.videoWidth;
-    canvas.height = video.videoHeight;
-    canvas.getContext('2d')?.drawImage(video, 0, 0);
+    canvas.width = target.width;
+    canvas.height = target.height;
+    const context = canvas.getContext('2d');
+    if (context) context.imageSmoothingQuality = 'high';
+    context?.drawImage(video, 0, 0, target.width, target.height);
     canvas.toBlob(async (blob) => {
       if (!blob) {
+        this.capturing = false;
         this.addDiagnostic('Camera', 'The photo could not be created from the camera preview.', `canvas=${canvas.width}x${canvas.height}`, {}, 'CAMERA_CAPTURE_FAILED');
         return;
       }
-      const angle = this.cameraAlignmentAngle();
+      const angle = tiltCorrection ? this.cameraAlignmentAngle() : null;
       const correction = angle !== null && Math.abs(angle) >= CAMERA_ROTATION_MIN_DEGREES && Math.abs(angle) <= CAMERA_ROTATION_MAX_DEGREES ? -angle : 0;
       if (angle !== null && Math.abs(angle) > CAMERA_ROTATION_MAX_DEGREES) {
         this.addDiagnostic('Camera alignment', `The image is tilted by about ${Math.abs(angle)}°. Automatic rotation is limited to ${CAMERA_ROTATION_MAX_DEGREES}°; review the crop before scanning.`);
       }
       try {
         const workingImage = correction === 0 ? blob : await this.rotateCameraImage(canvas, correction);
-        this.useImage(workingImage, `container-${new Date().toISOString().replaceAll(':', '-')}.jpg`, blob);
+        this.useImage(workingImage, this.capturedPhotoName(suffix), blob);
         if (correction !== 0) this.status.set(`Camera tilt automatically corrected by ${Math.abs(correction)}° for OCR. Review the crop before scanning.`);
       } catch (error: unknown) {
         this.addDiagnostic('Camera alignment', 'The captured image could not be rotation-corrected. The original image is still available for OCR.', this.errorMessage(error));
-        this.useImage(blob, `container-${new Date().toISOString().replaceAll(':', '-')}.jpg`, blob);
+        this.useImage(blob, this.capturedPhotoName(suffix), blob);
       }
       this.closeCamera();
     }, 'image/jpeg', 0.92);
+  }
+
+  private capturedPhotoName(size: PhotoSize): string {
+    return `container-${new Date().toISOString().replaceAll(':', '-')}-${size}.jpg`;
+  }
+
+  /** Takes a still photo at the stored maximum resolution, or returns null to fall back to the preview frame. */
+  private async takeMaxStillPhoto(): Promise<Blob | null> {
+    const stored = this.cameraMaxResolution();
+    if (!this.imageCapture || stored?.method !== 'takePhoto') return null;
+    try {
+      return await this.imageCapture.takePhoto({ imageWidth: stored.width, imageHeight: stored.height });
+    } catch (error: unknown) {
+      // The stored size is no longer valid (device, browser or lens changed): forget it so it is measured again at next start.
+      void this.deleteCameraMaxResolution();
+      this.addDiagnostic('Camera', 'The maximum-resolution photo could not be taken, so the preview frame was used instead. The camera will be tested again at the next start.', this.errorMessage(error));
+      return null;
+    }
   }
 
   private async rotateCameraImage(source: HTMLCanvasElement, angle: number): Promise<Blob> {
@@ -359,6 +428,8 @@ export class App {
     this.stopCameraAlignmentMonitoring();
     this.stream?.getTracks().forEach((track) => track.stop());
     this.stream = null;
+    this.imageCapture = null;
+    this.capturing = false;
     this.cameraOpen.set(false);
     this.cameraAlignmentAngle.set(null);
     this.cameraOrientationAngle = null;
@@ -470,6 +541,16 @@ export class App {
     this.ocrService.setMode(mode);
 
     const image = this.imageBlob();
+    if (mode === 'none') {
+      this.clearFields();
+      this.rawText.set([]);
+      this.rawScans.set([]);
+      this.selectedOcrLines.set([]);
+      this.cropRect.set(null);
+      this.cropDraft.set(DEFAULT_CROP);
+      this.status.set(image ? 'OCR is off. Save the photo on this device.' : 'OCR is off. Take or choose a photo to store it.');
+      return;
+    }
     if (!image) return;
     if (this.captureMode() === 'auto-crop') {
       // Re-run the same automatic analysis the initial "New"/"Existing" selection triggered, so
@@ -592,12 +673,13 @@ export class App {
     }
     try {
       const thumbnail = await this.createThumbnail(image);
+      const imageInfo = await this.readImageInfo(image);
       const database = await this.openSavedRecordsDatabase();
       const payload = this.createJsonPayload();
       const id = crypto.randomUUID();
       await new Promise<void>((resolve, reject) => {
         const transaction = database.transaction(['records', 'images'], 'readwrite');
-        transaction.objectStore('records').add({ id, savedAt: new Date().toISOString(), payload, thumbnail, hasImage: true, remoteStatus: 'not-saved-remotely' });
+        transaction.objectStore('records').add({ id, savedAt: new Date().toISOString(), payload, thumbnail, imageInfo, hasImage: true, remoteStatus: 'not-saved-remotely' });
         transaction.objectStore('images').add({ id, image });
         transaction.oncomplete = () => resolve();
         transaction.onerror = () => reject(transaction.error);
@@ -606,7 +688,8 @@ export class App {
       database.close();
       await this.loadSavedRecords();
       void this.syncSavedRecords();
-      this.status.set('Result and photo saved locally in browser database.');
+      this.photoSaved.set(true);
+      this.status.set(this.ocrDisabled() ? 'Photo saved locally in browser database.' : 'Result and photo saved locally in browser database.');
     } catch (error: unknown) {
       this.addDiagnostic('IndexedDB', 'JSON data could not be saved locally.', this.errorMessage(error));
     }
@@ -723,6 +806,7 @@ export class App {
     window.addEventListener('online', this.onlineHandler);
     window.addEventListener('offline', this.offlineHandler);
     void this.loadSavedRecords();
+    void this.initializeCameraResolution();
     const initializationError = this.ocrService.initializationError();
     if (initializationError) {
       this.addDiagnostic('OCR initialization', 'Local OCR could not be initialized. Refresh the app and try again.', initializationError);
@@ -748,6 +832,13 @@ export class App {
     this.rawScans.set([]);
     this.rawScansCollapsed.set(false);
     const selection = ++this.imageSelection;
+    this.photoSaved.set(false);
+    if (this.ocrDisabled()) {
+      // Without OCR there is nothing to review: the photo is stored right away.
+      this.status.set('OCR is off. Saving the photo on this device...');
+      void this.saveJsonToIndexedDb();
+      return;
+    }
     if (this.captureMode() === 'manual-crop') {
       this.status.set('Draw a crop around the ID and markings, then use the selected region to run OCR.');
       return;
@@ -794,6 +885,97 @@ export class App {
     this.updateField('containerId', `${this.fields().containerId.value.slice(0, 10)}${value.slice(-1)}`);
   }
 
+  /** Loads the stored maximum camera resolution, or measures it with temporary photos when it is missing. */
+  private async initializeCameraResolution(): Promise<void> {
+    if (typeof indexedDB === 'undefined' || !navigator.mediaDevices?.getUserMedia) {
+      this.cameraProbe.set('unavailable');
+      return;
+    }
+    try {
+      const stored = await this.readCameraMaxResolution();
+      if (stored) {
+        this.cameraMaxResolution.set(stored);
+        this.cameraProbe.set('ready');
+        return;
+      }
+    } catch (error: unknown) {
+      this.addDiagnostic('IndexedDB', 'The stored camera resolution could not be read.', this.errorMessage(error));
+    }
+    await this.measureCameraMaxResolution();
+  }
+
+  private async measureCameraMaxResolution(): Promise<void> {
+    const probingStatus = 'Detecting the maximum camera resolution. Allow camera access if asked; temporary photos are not kept.';
+    this.cameraProbe.set('probing');
+    this.status.set(probingStatus);
+    try {
+      const measured = await probeCameraMaxResolution();
+      this.cameraMaxResolution.set(measured);
+      this.cameraProbe.set('ready');
+      try {
+        await this.writeCameraMaxResolution(measured);
+      } catch (error: unknown) {
+        this.addDiagnostic('IndexedDB', 'The camera resolution could not be stored; it will be measured again at the next start.', this.errorMessage(error));
+      }
+      if (this.status() === probingStatus) this.status.set(`Maximum camera resolution detected: ${measured.width}x${measured.height}.`);
+    } catch (error: unknown) {
+      this.cameraProbe.set('unavailable');
+      this.addDiagnostic('Camera', 'The maximum camera resolution could not be detected. Check camera permission; the test is repeated at the next start.', this.errorMessage(error));
+      if (this.status() === probingStatus) this.status.set('Choose a container image to begin.');
+    }
+  }
+
+  private async readCameraMaxResolution(): Promise<CameraMaxResolution | null> {
+    const database = await this.openSavedRecordsDatabase();
+    try {
+      const value = await new Promise<unknown>((resolve, reject) => {
+        const request = database.transaction('settings', 'readonly').objectStore('settings').get(CAMERA_MAX_RESOLUTION_KEY);
+        request.onsuccess = () => resolve(request.result);
+        request.onerror = () => reject(request.error);
+      });
+      const stored = value as Partial<CameraMaxResolution> | undefined;
+      return stored && typeof stored.width === 'number' && typeof stored.height === 'number' && stored.width > 0 && stored.height > 0
+        ? stored as CameraMaxResolution
+        : null;
+    } finally {
+      database.close();
+    }
+  }
+
+  private async writeCameraMaxResolution(value: CameraMaxResolution): Promise<void> {
+    const database = await this.openSavedRecordsDatabase();
+    try {
+      await new Promise<void>((resolve, reject) => {
+        const transaction = database.transaction('settings', 'readwrite');
+        transaction.objectStore('settings').put(value);
+        transaction.oncomplete = () => resolve();
+        transaction.onerror = () => reject(transaction.error);
+        transaction.onabort = () => reject(transaction.error);
+      });
+    } finally {
+      database.close();
+    }
+  }
+
+  private async deleteCameraMaxResolution(): Promise<void> {
+    try {
+      const database = await this.openSavedRecordsDatabase();
+      try {
+        await new Promise<void>((resolve, reject) => {
+          const transaction = database.transaction('settings', 'readwrite');
+          transaction.objectStore('settings').delete(CAMERA_MAX_RESOLUTION_KEY);
+          transaction.oncomplete = () => resolve();
+          transaction.onerror = () => reject(transaction.error);
+          transaction.onabort = () => reject(transaction.error);
+        });
+      } finally {
+        database.close();
+      }
+    } catch (error: unknown) {
+      this.addDiagnostic('IndexedDB', 'The stored camera resolution could not be cleared.', this.errorMessage(error));
+    }
+  }
+
   private async loadSavedRecords(): Promise<void> {
     try {
       const database = await this.openSavedRecordsDatabase();
@@ -823,6 +1005,29 @@ export class App {
       remoteStatus: record.remoteStatus ?? 'not-saved-remotely',
       thumbnailUrl: record.thumbnail instanceof Blob ? URL.createObjectURL(record.thumbnail) : null,
     };
+  }
+
+  /** Pixel size and file size of the photo, kept on the record so the list does not have to load the image. */
+  private async readImageInfo(image: Blob): Promise<ImageInfo | undefined> {
+    try {
+      const { width, height } = await measureImage(image);
+      return { width, height, sizeBytes: image.size };
+    } catch {
+      return { width: 0, height: 0, sizeBytes: image.size };
+    }
+  }
+
+  protected imageInfoLabel(record: SavedRecord): string {
+    const info = record.imageInfo;
+    if (!info) return '';
+    const size = this.formatFileSize(info.sizeBytes);
+    return info.width > 0 && info.height > 0 ? `${info.width} × ${info.height} px · ${size}` : size;
+  }
+
+  private formatFileSize(bytes: number): string {
+    if (bytes < 1024) return `${bytes} B`;
+    if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(0)} KB`;
+    return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
   }
 
   protected savedRecordName(record: SavedRecord): string {
@@ -1985,6 +2190,7 @@ export class App {
         fileName: this.sourceName(),
         processedAt: new Date().toISOString(),
         manualCrop: this.cropRect(),
+        ocr: this.ocrDisabled() ? 'disabled' : this.ocrService.mode(),
       },
       container: {
         maxWorkingPressure: { bar: fields.maxWorkingPressureBar, psi: fields.maxWorkingPressurePsi },
@@ -2014,10 +2220,13 @@ export class App {
 
   private openSavedRecordsDatabase(): Promise<IDBDatabase> {
     return new Promise((resolve, reject) => {
-      const request = indexedDB.open('container-mark-reader', 2);
+      const request = indexedDB.open('container-mark-reader', 3);
       request.onupgradeneeded = (event) => {
         const database = request.result;
         const transaction = request.transaction;
+        if (!database.objectStoreNames.contains('settings')) {
+          database.createObjectStore('settings', { keyPath: 'key' });
+        }
         if (!database.objectStoreNames.contains('records')) {
           database.createObjectStore('records', { keyPath: 'id' });
         }

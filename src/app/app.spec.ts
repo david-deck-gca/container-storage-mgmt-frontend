@@ -30,12 +30,85 @@ describe('App', () => {
     const compiled = fixture.nativeElement as HTMLElement;
     const photoButtons = Array.from(compiled.querySelectorAll<HTMLButtonElement>('.photo-actions button'));
 
-    expect(photoButtons.map((button) => button.textContent?.trim())).toEqual(['New', 'Existing']);
+    expect(photoButtons.map((button) => button.textContent?.trim())).toEqual(['New (small)', 'New (max)', 'Existing']);
     expect(compiled.querySelector('.photo-actions > span')?.textContent?.trim()).toBe('Photo:');
     expect(compiled.querySelector('.capture-controls')?.children).toHaveLength(3);
     expect(compiled.querySelector<HTMLSelectElement>('.select-control select')?.value).toBe('auto-crop');
     expect(compiled.querySelector('.empty-preview button')).toBeNull();
     expect(compiled.querySelector('.source-actions')).toBeNull();
+  });
+
+  it('should keep New (max) disabled until the maximum camera resolution is known', () => {
+    const fixture = TestBed.createComponent(App);
+    const app = fixture.componentInstance as unknown as { cameraProbe: { set(value: string): void } };
+    const buttons = () => Array.from((fixture.nativeElement as HTMLElement).querySelectorAll<HTMLButtonElement>('.photo-actions button'));
+    const state = () => buttons().map((button) => button.disabled);
+    fixture.detectChanges(); // runs ngOnInit, which reports the camera as unavailable in this test environment
+
+    app.cameraProbe.set('probing');
+    fixture.detectChanges();
+    expect(state()).toEqual([true, true, false]);
+
+    app.cameraProbe.set('unavailable');
+    fixture.detectChanges();
+    expect(state()).toEqual([false, true, false]);
+
+    app.cameraProbe.set('ready');
+    fixture.detectChanges();
+    expect(state()).toEqual([false, false, false]);
+  });
+
+  it('should offer the device camera app only on touch devices', () => {
+    const touchPoints = Object.getOwnPropertyDescriptor(navigator, 'maxTouchPoints');
+    try {
+      Object.defineProperty(navigator, 'maxTouchPoints', { configurable: true, value: 0 });
+      let fixture = TestBed.createComponent(App);
+      fixture.detectChanges();
+      expect(Array.from((fixture.nativeElement as HTMLElement).querySelectorAll('.photo-actions button')).map((button) => button.textContent?.trim())).not.toContain('New (native)');
+
+      Object.defineProperty(navigator, 'maxTouchPoints', { configurable: true, value: 5 });
+      fixture = TestBed.createComponent(App);
+      fixture.detectChanges();
+      const compiled = fixture.nativeElement as HTMLElement;
+      expect(Array.from(compiled.querySelectorAll('.photo-actions button')).map((button) => button.textContent?.trim())).toContain('New (native)');
+      expect(compiled.querySelector('input[capture="environment"]')).not.toBeNull();
+    } finally {
+      if (touchPoints) Object.defineProperty(navigator, 'maxTouchPoints', touchPoints);
+      else delete (navigator as { maxTouchPoints?: number }).maxTouchPoints;
+    }
+  });
+
+  it('should offer an OCR mode that disables OCR and lets a photo be saved without scanning', () => {
+    const fixture = TestBed.createComponent(App);
+    const app = fixture.componentInstance as unknown as {
+      setOcrMode(mode: string): void;
+      imageBlob: { set(value: Blob | null): void };
+      previewUrl: { set(value: string | null): void };
+    };
+    fixture.detectChanges();
+    const compiled = fixture.nativeElement as HTMLElement;
+    const options = Array.from(compiled.querySelectorAll<HTMLOptionElement>('.select-control select option')).map((option) => option.value);
+    expect(options).toContain('none');
+
+    app.setOcrMode('none');
+    app.imageBlob.set(new Blob(['x'], { type: 'image/jpeg' }));
+    app.previewUrl.set('blob:test');
+    fixture.detectChanges();
+
+    expect(compiled.querySelector('.run-button')).toBeNull();
+    expect(compiled.querySelector('.crop-selection')).toBeNull();
+    expect(Array.from(compiled.querySelectorAll('.result-actions button')).map((button) => button.textContent?.trim())).toEqual(['Save on this device']);
+    localStorage.clear();
+  });
+
+  it('should describe a saved photo by pixel size and file size', () => {
+    const fixture = TestBed.createComponent(App);
+    const app = fixture.componentInstance as unknown as { imageInfoLabel(record: unknown): string };
+
+    expect(app.imageInfoLabel({ imageInfo: { width: 8160, height: 6120, sizeBytes: 14_600_000 } })).toBe('8160 × 6120 px · 13.9 MB');
+    expect(app.imageInfoLabel({ imageInfo: { width: 1500, height: 1125, sizeBytes: 350_000 } })).toBe('1500 × 1125 px · 342 KB');
+    expect(app.imageInfoLabel({ imageInfo: { width: 0, height: 0, sizeBytes: 900 } })).toBe('900 B');
+    expect(app.imageInfoLabel({})).toBe('');
   });
 
   it('should render an API host override field at the top of the page', () => {

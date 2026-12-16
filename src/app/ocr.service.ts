@@ -8,12 +8,14 @@ import * as ort from 'onnxruntime-web';
 // Node.js/onnxruntime-node instead of the browser's single-threaded WASM runtime. Field-extraction
 // code that works around PaddleOCR-specific quirks must key off `isPaddleOcrEngine`, not off
 // "server vs browser" - 'server-node' behaves like the browser engine, not like PaddleOCR.
-export type OcrMode = 'browser' | 'server-fast' | 'server-accurate' | 'server-node';
+// 'none' disables OCR entirely (and the camera tilt correction that only exists to help OCR): photos are
+// just captured and stored.
+export type OcrMode = 'none' | 'browser' | 'server-fast' | 'server-accurate' | 'server-node';
 export type OcrLine = { text: string; mean: number; box?: number[][] };
 
 const OCR_MODE_STORAGE_KEY = 'ocr-mode';
 const OCR_API_HOST_STORAGE_KEY = 'ocr-api-host';
-const VALID_OCR_MODES: readonly OcrMode[] = ['browser', 'server-fast', 'server-accurate', 'server-node'];
+const VALID_OCR_MODES: readonly OcrMode[] = ['none', 'browser', 'server-fast', 'server-accurate', 'server-node'];
 // Temporary prototype default: the app is published on GitHub Pages (HTTPS) while the OCR APIs
 // still run on this LAN-only dev machine. Remove once the APIs are reachable at a stable address.
 const DEFAULT_API_HOST = '192.168.1.96';
@@ -27,7 +29,7 @@ type ServerEngine = { port: number; profile?: 'fast' | 'accurate' };
 // PWA over HTTPS (for camera access) while the OCR APIs run on a different dev machine on the
 // local network. If an API is ever reverse-proxied under a different host/path than the PWA,
 // adjust `serverDetectUrl` accordingly.
-const SERVER_ENGINES: Record<Exclude<OcrMode, 'browser'>, ServerEngine> = {
+const SERVER_ENGINES: Record<Exclude<OcrMode, 'browser' | 'none'>, ServerEngine> = {
   'server-fast': { port: 8000, profile: 'fast' },
   'server-accurate': { port: 8000, profile: 'accurate' },
   'server-node': { port: 8100 },
@@ -38,6 +40,7 @@ export class OcrService {
   readonly initializationError = signal<string | null>(null);
   readonly mode = signal<OcrMode>(loadStoredOcrMode());
   readonly apiHost = signal<string>(loadStoredApiHost());
+  readonly disabled = computed(() => this.mode() === 'none');
   readonly isPaddleOcrEngine = computed(() => {
     const mode = this.mode();
     return mode === 'server-fast' || mode === 'server-accurate';
@@ -88,6 +91,9 @@ export class OcrService {
 
   async detect(url: string): Promise<OcrLine[]> {
     const mode = this.mode();
+    if (mode === 'none') {
+      throw new Error('OCR is disabled.');
+    }
     if (mode !== 'browser') {
       return this.detectRemote(url, SERVER_ENGINES[mode]);
     }

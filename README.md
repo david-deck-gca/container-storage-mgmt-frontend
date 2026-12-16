@@ -39,7 +39,13 @@ The capture button remains enabled when the camera is tilted. A warning is shown
 The user can provide an image in two ways:
 
 - **Existing**: select an image from the device.
-- **New**: capture an image with the device camera. The rear camera is preferred, with an ideal capture size of 1920 x 1080 pixels.
+- **New (small)**: capture with the in-app camera preview (rear camera preferred, with the alignment guide). The long side is reduced to at most 1500 pixels, keeping the aspect ratio; photos are never enlarged.
+- **New (max)**: capture at the maximum resolution of the device camera. Where `ImageCapture.takePhoto()` is available (Chrome on Android) a still photo is taken at the stored maximum size and saved as-is (no canvas re-encoding, no rotation correction). Otherwise the preview stream resolution is used (for example Safari on iPhone/iPad, whose stream is below the sensor resolution).
+- **New (native)**: shown on touch devices only. Opens the device camera app (`<input capture>`), so resolution and image processing follow the camera app settings (for example 12 or 48/50 MP). No alignment guide.
+
+### Maximum camera resolution detection
+
+The maximum resolution is stored in the IndexedDB `container-mark-reader` database (version 3, `settings` store, key `cameraMaxResolution`: `width`, `height`, `method`, `deviceId`, `measuredAt`). When it is missing, the app measures it at startup: it asks the camera for its announced maximum, takes temporary photos (tried from the largest size down) and stores the size actually produced. Temporary photos are discarded and never saved or sent. **New (small)** and **New (max)** stay disabled while the test runs (camera permission is requested on first launch); **New (max)** stays disabled if the test fails, and the test is repeated at the next start. If a maximum-size photo later fails, the stored value is cleared and measured again at the next start.
 
 For an existing image, the application:
 
@@ -137,8 +143,9 @@ The active browser model bundle comes from the `@gutenye/ocr-models` npm package
 This is a prototype: the goal is to let users directly compare accuracy and
 response time across every OCR engine available, not just pick one and
 forget the others. A second "OCR:" selector beside the Crop mode selector
-lets the user choose, at any time, between four engines:
+lets the user choose, at any time, between four engines or no OCR at all:
 
+- **None (no OCR)**: OCR is disabled, and so is the camera tilt guidance/correction (which only exists to help OCR). The app just captures or loads a photo and stores it in IndexedDB straight away, without scanning (a **Save on this device** button remains if OCR is switched off while a photo is already loaded). The saved-results list shows each photo's size in pixels (width × height) and its file size; records saved before this feature have no size shown. Saved JSON keeps the same shape with empty container fields and `source.ocr: "disabled"`.
 - **Browser (local)** (default): the on-device ONNX pipeline described
   above (`@gutenye/ocr-browser` + `onnxruntime-web`, single WASM thread).
 - **Server - PaddleOCR (fast)**: POSTs the already-cropped/scaled working
